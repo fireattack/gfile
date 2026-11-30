@@ -18,12 +18,6 @@ from tqdm import tqdm
 from urllib3.util.retry import Retry
 
 PRIMARY_DOMAIN = 'gigafile.jp'
-ALT_DOMAIN = 'gigafile.nu'
-
-
-def normalize_gigafile_url(url):
-    """Normalize a gigafile URL to use the primary domain (.jp)."""
-    return re.sub(r'\.gigafile\.nu\b', f'.{PRIMARY_DOMAIN}', url)
 
 
 def bytes_to_size_str(bytes):
@@ -89,8 +83,6 @@ def split_file(input_file, out, target_size=None, start=0, chunk_copy_size=1024*
 class GFile:
     def __init__(self, file_or_url, progress=False, thread_num=4, chunk_size=1024*1024*10, chunk_copy_size=1024*1024, timeout=10,
                  aria2=False, key=None, mute=False, verify=True, **kwargs) -> None:
-        if isinstance(file_or_url, str) and 'gigafile.nu' in file_or_url:
-            file_or_url = normalize_gigafile_url(file_or_url)
         self.file_or_url = file_or_url
         self.chunk_size = size_str_to_bytes(chunk_size)
         self.chunk_copy_size = size_str_to_bytes(chunk_copy_size)
@@ -221,7 +213,7 @@ class GFile:
 
 
     def get_download_page(self):
-        uploaded_url = normalize_gigafile_url(self.data['url'])
+        uploaded_url = self.data['url']
 
         f = Path(self.file_or_url)
         f_size = f.stat().st_size
@@ -266,7 +258,6 @@ class GFile:
         if not m:
             print(f'ERROR: Invalid URL: {url}. It should be a valid gigafile URL.')
             return
-        url = normalize_gigafile_url(url)
         server_id = m[1]
         file_id = m[2]
         r = self.session.get(url) # setup cookie
