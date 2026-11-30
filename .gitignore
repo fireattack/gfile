@@ -4,8 +4,10 @@ __pycache__/
 *$py.class
 .vscode/
 
-tests/
 test*
+!/tests/
+/tests/*
+!/tests/test_live_transfer.py
 note.txt
 
 # C extensions

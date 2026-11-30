@@ -9,6 +9,7 @@ from datetime import datetime
 from os import rename
 from pathlib import Path
 from subprocess import run
+from urllib.parse import urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -17,7 +18,7 @@ from requests_toolbelt import MultipartEncoder, StreamingIterator
 from tqdm import tqdm
 from urllib3.util.retry import Retry
 
-PRIMARY_DOMAIN = 'gigafile.jp'
+PRIMARY_DOMAIN = 'gigafile.nu'
 
 
 def bytes_to_size_str(bytes):
@@ -237,11 +238,12 @@ class GFile:
         return uploaded_url
 
 
-    def _fetch_real_filename(self, server_id, file_id, fallback_name):
+    def _fetch_real_filename(self, page_url, file_id, fallback_name):
         """Fetch the real filename when it's masked in the HTML."""
         try:
             timestamp = int(time.time() * 1000) # not really required, but just to be safe
-            api_url = f'https://{server_id}x.{PRIMARY_DOMAIN}/get_uploaded_file_name_jx.php?file={file_id}&_={timestamp}'
+            server_id, domain = urlsplit(page_url).hostname.split('.', 1)
+            api_url = f'https://{server_id}x.{domain}/get_uploaded_file_name_jx.php?file={file_id}&_={timestamp}'
             r = self.session.get(api_url)
             r.raise_for_status()
             data = r.json()
@@ -254,12 +256,11 @@ class GFile:
 
 
     def parse_download_page(self, url):
-        m = re.search(r'^https?:\/\/(\d+?)\.gigafile\.(?:jp|nu)\/([a-z0-9-]+)$', url)
+        m = re.search(r'^https?://\d+\.gigafile\.(?:jp|nu)/([a-z0-9-]+)$', url)
         if not m:
             print(f'ERROR: Invalid URL: {url}. It should be a valid gigafile URL.')
             return
-        server_id = m[1]
-        file_id = m[2]
+        file_id = m[1]
         r = self.session.get(url) # setup cookie
         files_info = []
         try:
@@ -271,13 +272,13 @@ class GFile:
                     file_id = re.search(r'download\(\d+, *\'(.+?)\'', ele.select_one('.download_panel_btn_dl')['onclick'])[1]
                     size_str = re.search(r'（(.+?)）', ele.select_one('.matomete_file_info > span:nth-child(3)').text.strip())[1]
                     if '*' in web_name:
-                        web_name = self._fetch_real_filename(server_id, file_id, web_name)
+                        web_name = self._fetch_real_filename(r.url, file_id, web_name)
                     files_info.append((web_name, size_str, file_id))
             else:
                 size_str = soup.select_one('.dl_size').text.strip()
                 web_name = soup.select_one('#dl').text.strip()
                 if '*' in web_name:
-                    web_name = self._fetch_real_filename(server_id, file_id, web_name)
+                    web_name = self._fetch_real_filename(r.url, file_id, web_name)
                 files_info.append((web_name, size_str, file_id))
         except Exception as ex:
             print(f'ERROR: Failed to parse the page {url}.')

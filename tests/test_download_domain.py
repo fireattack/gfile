@@ -46,3 +46,20 @@ class DownloadDomainTest(unittest.TestCase):
             ('video.mp4', '5 B', '0301-test'),
         ])
         gfile.session.get.assert_called_once_with(url)
+
+    def test_masked_filename_lookup_uses_the_download_page_host(self):
+        for domain in ('gigafile.nu', 'gigafile.jp'):
+            with self.subTest(domain=domain):
+                url = 'https://38.gigafile.jp/0301-test'
+                gfile = GFile(url)
+                page, api = MagicMock(), MagicMock()
+                page.url = f'https://39.{domain}/0301-test'
+                page.text = '<span class="dl_size">5 B</span><span id="dl">v****.mp4</span>'
+                api.json.return_value = {'filename': 'video.mp4'}
+                gfile.session.get = MagicMock(side_effect=[page, api])
+
+                self.assertEqual(gfile.parse_download_page(url), [('video.mp4', '5 B', '0301-test')])
+                self.assertEqual(gfile.session.get.call_args_list[0], call(url))
+                api_url = gfile.session.get.call_args_list[1].args[0]
+                self.assertEqual(api_url.split('&_=', 1)[0],
+                                 f'https://39x.{domain}/get_uploaded_file_name_jx.php?file=0301-test')
