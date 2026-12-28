@@ -27,6 +27,7 @@ def main():
     parser.add_argument('-s', '--chunk-size', dest='chunk_size', default="100MB", help='chunk size per upload in bytes; note: chunk_size*thread will be loaded into memory [default: 100MB]')
     parser.add_argument('-m', '--copy-size', dest='chunk_copy_size', default="1MB", help='specifies size to copy the main file into pieces [default: 1MB]')
     parser.add_argument('-t', '--timeout', type=int, default=10, help='specifies timeout time (in seconds) [default: 10]')
+    parser.add_argument('-l', '--lifetime', dest='lifetime', default=None, help='file retention period in days, or "max" for the longest supported lifetime [default: 100]')
     parser.add_argument('-k', '--key', '--password', dest='key', default=None, help='specifies the key/password for the file')
     parser.add_argument('--mute', action='store_true', help='mute initial message and warnings (only the final result and errors will be shown)')
     verify_group = parser.add_mutually_exclusive_group()

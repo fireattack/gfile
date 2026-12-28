@@ -9,7 +9,7 @@ from datetime import datetime
 from os import rename
 from pathlib import Path
 from subprocess import run
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -19,6 +19,19 @@ from tqdm import tqdm
 from urllib3.util.retry import Retry
 
 PRIMARY_DOMAIN = 'gigafile.nu'
+DEFAULT_LIFETIME = 100
+FALLBACK_LIFETIMES = [5, 7, 14, 30, 60, 100, 150]
+GF_METER_JS_URL = f'https://src.{PRIMARY_DOMAIN}/js/gf_meter.js'
+
+
+def _parse_lifetimes_from_js(js_text):
+    cleaned = re.sub(r'/\*.*?\*/', '', js_text, flags=re.DOTALL)
+    cleaned = re.sub(r'//.*', '', cleaned)
+    m = re.search(r'\blists\s*:\s*\[([^\]]+)\]', cleaned)
+    if not m:
+        return None
+    values = sorted({int(x) for x in re.findall(r'\d+', m.group(1)) if int(x) > 0})
+    return values or None
 
 
 def bytes_to_size_str(bytes):
@@ -83,7 +96,7 @@ def split_file(input_file, out, target_size=None, start=0, chunk_copy_size=1024*
 
 class GFile:
     def __init__(self, file_or_url, progress=False, thread_num=4, chunk_size=1024*1024*10, chunk_copy_size=1024*1024, timeout=10,
-                 aria2=False, key=None, mute=False, verify=True, **kwargs) -> None:
+                 aria2=False, key=None, mute=False, verify=True, lifetime=None, **kwargs) -> None:
         self.file_or_url = file_or_url
         self.chunk_size = size_str_to_bytes(chunk_size)
         self.chunk_copy_size = size_str_to_bytes(chunk_copy_size)
@@ -100,6 +113,46 @@ class GFile:
         self.mute = mute
         self.verify = verify
         self.key = key
+        self.lifetime = lifetime
+        self._resolved_lifetime = None
+
+
+    def get_supported_lifetimes(self, homepage_html=None):
+        js_url = GF_METER_JS_URL
+        if homepage_html:
+            m = re.search(r'src=["\']([^"\']*gf_meter\.js[^"\']*)["\']', homepage_html)
+            if m:
+                js_url = urljoin(f'https://{PRIMARY_DOMAIN}/', m.group(1))
+        try:
+            resp = self.session.get(js_url, timeout=min(self.timeout, 5))
+            resp.raise_for_status()
+            lifetimes = _parse_lifetimes_from_js(resp.text)
+            if lifetimes:
+                return lifetimes
+        except Exception as ex:
+            if not self.mute:
+                print(f'Warning: Failed to fetch supported lifetimes from {js_url}: {ex}')
+        return list(FALLBACK_LIFETIMES)
+
+
+    def _resolve_lifetime(self, homepage_html=None):
+        if self.lifetime is None:
+            return str(DEFAULT_LIFETIME)
+        if isinstance(self.lifetime, str) and self.lifetime.strip().lower() == 'max':
+            supported = self.get_supported_lifetimes(homepage_html=homepage_html)
+            return str(max(supported))
+        if isinstance(self.lifetime, bool):
+            raise ValueError(f'Invalid lifetime: {self.lifetime!r}')
+        try:
+            val = int(str(self.lifetime).strip())
+        except (TypeError, ValueError):
+            raise ValueError(f'Invalid lifetime: {self.lifetime!r}. Expected an integer number of days or "max".')
+        if val <= 0:
+            raise ValueError(f'Invalid lifetime: {val}. Must be a positive integer.')
+        supported = self.get_supported_lifetimes(homepage_html=homepage_html)
+        if val not in supported:
+            raise ValueError(f'Unsupported lifetime: {val}. Supported values: {supported}')
+        return str(val)
 
 
     def upload_chunk(self, chunk_no, chunks):
@@ -108,12 +161,13 @@ class GFile:
             split_file(self.file_or_url, f, self.chunk_size, start=chunk_no * self.chunk_size, chunk_copy_size=self.chunk_copy_size)
             chunk_size = f.tell()
             f.seek(0)
+            lifetime = self._resolved_lifetime or self._resolve_lifetime()
             fields = {
                 "id": self.token,
                 "name": Path(self.file_or_url).name,
                 "chunk": str(chunk_no),
                 "chunks": str(chunks),
-                "lifetime": "100",
+                "lifetime": lifetime,
                 "file": ("blob", f, "application/octet-stream"),
             }
             form_data = MultipartEncoder(fields)
@@ -181,7 +235,9 @@ class GFile:
             for i in range(self.thread_num):
                 self.pbar.append(tqdm(total=size, unit="B", unit_scale=True, leave=False, unit_divisor=1024, ncols=100, position=i))
 
-        self.server = re.search(r'var server = "(.+?)"', self.session.get(f'https://{PRIMARY_DOMAIN}/').text)[1]
+        homepage_html = self.session.get(f'https://{PRIMARY_DOMAIN}/').text
+        self.server = re.search(r'var server = "(.+?)"', homepage_html)[1]
+        self._resolved_lifetime = self._resolve_lifetime(homepage_html=homepage_html)
 
         # upload the first chunk to set cookies properly.
         self.upload_chunk(0, chunks)
