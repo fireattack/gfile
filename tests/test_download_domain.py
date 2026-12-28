@@ -21,7 +21,11 @@ class DownloadDomainTest(unittest.TestCase):
                     gfile.data = {'url': url, 'finished_at': 'now'}
                     page, download = MagicMock(), MagicMock()
                     page.text = '<span class="dl_size">5 B</span><span id="dl">video.mp4</span>'
-                    download.__enter__.return_value.headers = {'Content-Length': '5'}
+                    download.__enter__.return_value.headers = {
+                        'Content-Length': '5',
+                        'Content-Type': 'application/octet-stream',
+                        'Content-Disposition': 'attachment; filename="video.mp4"',
+                    }
                     gfile.session.get = MagicMock(side_effect=[page, download])
 
                     with redirect_stdout(io.StringIO()) as stdout:

@@ -213,7 +213,34 @@ class GFile:
         return self # for chain
 
 
+    @staticmethod
+    def _parse_content_length(headers):
+        lower = {k.lower(): v for k, v in headers.items()}
+        raw = lower.get('content-length')
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
+
+
+    @staticmethod
+    def _validate_download_response(response):
+        lower = {k.lower(): v for k, v in response.headers.items()}
+        content_type = (lower.get('content-type') or '').split(';', 1)[0].strip().lower()
+        if content_type.startswith('text/') or content_type == 'application/json':
+            return False, f'unexpected Content-Type {content_type!r}'
+        content_disposition = lower.get('content-disposition') or ''
+        if not re.search(r'\bfilename\*?\s*=', content_disposition, re.IGNORECASE):
+            return False, f'missing filename in Content-Disposition ({content_disposition!r})'
+        return True, None
+
+
     def get_download_page(self):
+        if not self.data or 'url' not in self.data:
+            return
         uploaded_url = self.data['url']
 
         f = Path(self.file_or_url)
@@ -222,10 +249,18 @@ class GFile:
             if not self.mute:
                 print(f"Check if the file {f.name} is uploaded successfully...")
             files_info = self.parse_download_page(uploaded_url)
+            if not files_info:
+                print(f"ERROR: Could not parse download page {uploaded_url} for verification.")
+                return
             file_id = files_info[0][2]
             download_url = uploaded_url.rsplit('/', 1)[0] + '/download.php?file=' + file_id
             with self.session.get(download_url, stream=True) as r:
-                uploaded_size = int(r.headers.get('Content-Length', 0))
+                r.raise_for_status()
+                valid, reason = self._validate_download_response(r)
+                if not valid:
+                    print(f"ERROR: Verification response for {f.name} at {uploaded_url} is not a valid file download ({reason}).")
+                    return
+                uploaded_size = self._parse_content_length(r.headers)
             if not uploaded_size or uploaded_size != f_size:
                 print(f"ERROR: File size of {f.name} at {uploaded_url} mismatches: expected {f_size}, got {uploaded_size}.")
                 print('This means the upload is corrupted. Please try again.')
@@ -314,6 +349,10 @@ class GFile:
                 # resolve the redirect manually so aria2 get the correct cookies
                 with self.session.get(download_url, stream=True) as response:
                     response.raise_for_status()
+                    valid, reason = self._validate_download_response(response)
+                    if not valid:
+                        print(f"ERROR: Download response for {web_name} is not a valid file download ({reason}).")
+                        continue
                     aria2_url = response.url
                 cookie_str = "; ".join([f"{cookie.name}={cookie.value}" for cookie in self.session.cookies])
                 cmd = ['aria2c', aria2_url, '--header', f'Cookie: {cookie_str}', '-o', filename]
@@ -325,7 +364,11 @@ class GFile:
             temp = filename + '.dl'
             with self.session.get(download_url, stream=True) as r:
                 r.raise_for_status()
-                filesize = int(r.headers['Content-Length'])
+                valid, reason = self._validate_download_response(r)
+                if not valid:
+                    print(f"ERROR: Download response for {web_name} is not a valid file download ({reason}).")
+                    continue
+                filesize = self._parse_content_length(r.headers)
                 if self.progress:
                     desc = filename if len(filename) <= 20 else filename[0:11] + '..' + filename[-7:]
                     self.pbar = tqdm(total=filesize, unit='B', unit_scale=True, unit_divisor=1024, desc=desc)
@@ -336,11 +379,16 @@ class GFile:
             if self.pbar: self.pbar.close()
 
             filesize_downloaded = Path(temp).stat().st_size
-            print(f'Filesize check: expected: {filesize}; actual: {filesize_downloaded}', end=' ')
-            if filesize == filesize_downloaded:
-                print("Succeeded.")
+            if filesize is None:
+                print(f'Filesize check: Content-Length header missing; downloaded {filesize_downloaded} bytes.')
                 rename(temp, filename)
+                downloaded.append(filename)
             else:
-                print(f"ERROR: Downloaded file is corrupt. Please check the broken file at {temp} and delete it yourself if needed.")
-            downloaded.append(filename)
+                print(f'Filesize check: expected: {filesize}; actual: {filesize_downloaded}', end=' ')
+                if filesize == filesize_downloaded:
+                    print("Succeeded.")
+                    rename(temp, filename)
+                    downloaded.append(filename)
+                else:
+                    print(f"ERROR: Downloaded file is corrupt. Please check the broken file at {temp} and delete it yourself if needed.")
         return downloaded
