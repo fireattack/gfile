@@ -106,12 +106,12 @@ class GFile:
         self.data = None
         self.pbar = None
         self.timeout = timeout
-        self.retries = retries
+        self.retries = max(0, int(retries))
         self.session = requests_retry_session(retries=self.retries)
+        self._no_retry = HTTPAdapter()
         self.session.request = functools.partial(self.session.request, timeout=self.timeout)
         self.cookies = None
         self.current_chunk = 0
-        self.failed = False
         self._chunk_cond = threading.Condition()
         self._failed_event = threading.Event()
         self.aria2 = aria2
@@ -129,7 +129,8 @@ class GFile:
             if m:
                 js_url = urljoin(f'https://{PRIMARY_DOMAIN}/', m.group(1))
         try:
-            resp = self.session.get(js_url, timeout=min(self.timeout, 5))
+            self.session.mount(js_url, self._no_retry)
+            resp = self.session.get(js_url, timeout=min(self.timeout or 5, 5))
             resp.raise_for_status()
             lifetimes = _parse_lifetimes_from_js(resp.text)
             if lifetimes:
@@ -152,8 +153,13 @@ class GFile:
             raise ValueError(f'Unsupported lifetime: {value}. Supported values: {supported}')
         return str(days)
 
+
+    @property
+    def failed(self):
+        return self._failed_event.is_set()
+
+
     def _abort_upload(self):
-        self.failed = True
         self._failed_event.set()
         with self._chunk_cond:
             self._chunk_cond.notify_all()
@@ -208,8 +214,7 @@ class GFile:
                         raise RuntimeError('Upload aborted')
                     break
 
-        max_retries = max(0, int(self.retries))
-        for attempt in range(max_retries + 1):
+        for attempt in range(self.retries + 1):
             if self._failed_event.is_set():
                 return
             try:
@@ -223,12 +228,12 @@ class GFile:
             except Exception as ex:
                 if self._failed_event.is_set():
                     return
-                if attempt == max_retries:
+                if attempt == self.retries:
                     self._abort_upload()
                     raise
                 if not self.mute:
                     print(ex)
-                    print(f'Retrying chunk {chunk_no + 1}/{chunks} ({attempt + 1}/{max_retries})...')
+                    print(f'Retrying chunk {chunk_no + 1}/{chunks} ({attempt + 1}/{self.retries})...')
                 if self._failed_event.wait(min(0.5 * 2**attempt, 30)):
                     return
 
@@ -247,27 +252,31 @@ class GFile:
         self.pbar = None
         self.data = None
         self.current_chunk = 0
-        self.failed = False
-        self._chunk_cond = threading.Condition()
-        self._failed_event = threading.Event()
+        self._failed_event.clear()
         assert Path(self.file_or_url).exists()
         size = Path(self.file_or_url).stat().st_size
         if size == 0:
-            self.failed = True
+            self._abort_upload()
             print(f'ERROR: Cannot upload empty (0-byte) file: {self.file_or_url}')
             return self
         chunks = math.ceil(size / self.chunk_size)
         if not self.mute:
             print(f'Filesize {bytes_to_size_str(size)}, chunk size: {bytes_to_size_str(self.chunk_size)}, total chunks: {chunks}')
 
+        homepage = self.session.get(f'https://{PRIMARY_DOMAIN}/')
+        homepage.raise_for_status()
+        server = re.search(r'var server = "(.+?)"', homepage.text)
+        if not server:
+            raise RuntimeError('No upload server found')
+        self.server = server[1]
+        self._resolved_lifetime = self._resolve_lifetime(homepage.text)
+        # Only upload_chunk can rewind the body safely for a retry.
+        self.session.mount(f'https://{self.server}/upload_chunk.php', self._no_retry)
+
         if self.progress:
             self.pbar = []
             for i in range(self.thread_num):
                 self.pbar.append(tqdm(total=size, unit="B", unit_scale=True, leave=False, unit_divisor=1024, ncols=100, position=i))
-
-        homepage_html = self.session.get(f'https://{PRIMARY_DOMAIN}/').text
-        self.server = re.search(r'var server = "(.+?)"', homepage_html)[1]
-        self._resolved_lifetime = self._resolve_lifetime(homepage_html=homepage_html)
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num)
         futures = []
@@ -296,7 +305,7 @@ class GFile:
         print('')
         if not self.data or 'url' not in self.data:
             print('ERROR: Something went wrong and upload failed. Returned data:', self.data)
-            self.failed = True
+            self._abort_upload()
             return self
         self.data['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         return self # for chain

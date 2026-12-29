@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from gfile import GFile
 
@@ -23,6 +23,20 @@ def _consume_streamer(streamer):
 
 
 class UploadReliabilityTest(unittest.TestCase):
+    def setUp(self):
+        lifetimes = patch.object(GFile, 'get_supported_lifetimes', return_value=[5, 100, 150])
+        lifetimes.start()
+        self.addCleanup(lifetimes.stop)
+
+    def test_only_chunk_posts_skip_adapter_retries(self):
+        gf = GFile(__file__, retries=2, mute=True)
+        gf.session.get = MagicMock(return_value=MagicMock(text='var server = "38.gigafile.nu";'))
+        gf.session.post = MagicMock(return_value=_make_json_response({'status': 0, 'url': 'ok'}))
+        gf.upload()
+        adapter = gf.session.get_adapter
+        self.assertEqual(adapter('https://38.gigafile.nu/upload_chunk.php').max_retries.total, 0)
+        self.assertEqual(adapter('https://38.gigafile.nu/download.php').max_retries.total, 2)
+
     def test_upload_chunk_bounded_retries(self):
         with tempfile.TemporaryDirectory() as directory:
             file_path = Path(directory) / 'sample.bin'

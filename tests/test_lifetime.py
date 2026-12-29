@@ -69,6 +69,7 @@ class UploadLifetimeTest(unittest.TestCase):
         result = gf.get_supported_lifetimes()
 
         self.assertEqual(result, FALLBACK_LIFETIMES)
+        self.assertEqual(gf.session.get_adapter(GF_METER_JS_URL).max_retries.total, 0)
         gf.session.get.assert_called_once_with(GF_METER_JS_URL, timeout=5)
 
     def test_default_lifetime_uses_discovered_max(self):
