@@ -1,6 +1,5 @@
 import concurrent.futures
 import functools
-import io
 import math
 import re
 import threading
@@ -15,7 +14,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
-from requests_toolbelt import MultipartEncoder, StreamingIterator
+from requests_toolbelt import MultipartEncoder
 from tqdm import tqdm
 from urllib3.util.retry import Retry
 
@@ -72,36 +71,63 @@ def requests_retry_session(
     return session
 
 
-def split_file(input_file, out, target_size=None, start=0, chunk_copy_size=1024*1024):
-    input_file = Path(input_file)
-    size = 0
+class _ChunkReader:
+    """Expose just one file range. MultipartEncoder expects len to decrease as it reads."""
 
-    input_size = input_file.stat().st_size
-    if target_size is None:
-        output_size = input_size - start
-    else:
-        output_size = min(target_size, input_size - start)
+    def __init__(self, source, start, length):
+        self.source = source
+        self.source.seek(start)
+        self.len = length
 
-    with open(input_file, 'rb') as f:
-        f.seek(start)
-        while True:
-            if size == output_size: break
-            if size > output_size:
-                raise Exception(f'Size ({size}) is larger than {target_size} bytes!')
-            current_chunk_size = min(chunk_copy_size, output_size - size)
-            chunk = f.read(current_chunk_size)
-            if not chunk: break
-            size += len(chunk)
-            out.write(chunk)
+    def read(self, size=-1):
+        if size == 0 or not self.len:
+            return b''
+        data = self.source.read(self.len if size < 0 else min(size, self.len))
+        if not data:
+            raise EOFError('File ended during upload')
+        self.len -= len(data)
+        return data
+
+
+class _OrderedEncoder(MultipartEncoder):
+    def __init__(self, fields, upload, chunk_no, bar):
+        super().__init__(fields)
+        self.remaining = self.len
+        self.upload = upload
+        self.chunk_no = chunk_no
+        self.bar = bar
+        if bar is not None:
+            bar.reset(total=self.len)
+
+    def read(self, size=-1):
+        if not self.remaining or size == 0:
+            return b''
+
+        # The server can finish at Content-Length, before requests asks for EOF.
+        # Hold back one byte even when the body exactly fills a read buffer.
+        upload = self.upload
+        if self.remaining == 1 or size < 0:
+            with upload._chunk_cond:
+                upload._chunk_cond.wait_for(lambda: upload.failed or self.chunk_no == upload.current_chunk)
+        else:
+            size = min(size, self.remaining - 1)
+        if upload.failed:
+            raise RuntimeError('Upload aborted')
+
+        data = super().read(size)
+        self.remaining -= len(data)
+        if self.bar is not None:
+            self.bar.update(len(data))
+        return data
 
 
 class GFile:
     def __init__(self, file_or_url, progress=False, thread_num=4, chunk_size=1024*1024*10, chunk_copy_size=1024*1024, timeout=10,
-                 aria2=False, key=None, mute=False, verify=True, retries=5, lifetime=None, **kwargs) -> None:
+                 aria2=False, key=None, mute=False, verify=True, retries=5, lifetime=None, buffer_size=None, **kwargs) -> None:
         self.file_or_url = file_or_url
         self.chunk_size = size_str_to_bytes(chunk_size)
-        self.chunk_copy_size = size_str_to_bytes(chunk_copy_size)
-        self.thread_num=thread_num
+        self.buffer_size = size_str_to_bytes(chunk_copy_size if buffer_size is None else buffer_size)
+        self.thread_num = thread_num
         self.progress = progress
         self.data = None
         self.pbar = None
@@ -120,6 +146,16 @@ class GFile:
         self.key = key
         self.lifetime = lifetime
         self._resolved_lifetime = None
+        self._upload_size = None
+
+
+    @property
+    def chunk_copy_size(self):
+        return self.buffer_size
+
+    @chunk_copy_size.setter
+    def chunk_copy_size(self, value):
+        self.buffer_size = size_str_to_bytes(value)
 
 
     def get_supported_lifetimes(self, homepage_html=None):
@@ -166,67 +202,40 @@ class GFile:
 
 
     def upload_chunk(self, chunk_no, chunks):
+        if self.failed:
+            return
         bar = self.pbar[chunk_no % self.thread_num] if self.pbar else None
-        with io.BytesIO() as f:
-            split_file(self.file_or_url, f, self.chunk_size, start=chunk_no * self.chunk_size, chunk_copy_size=self.chunk_copy_size)
-            chunk_size = f.tell()
-            f.seek(0)
-            lifetime = self._resolved_lifetime or self._resolve_lifetime()
-            fields = {
-                "id": self.token,
-                "name": Path(self.file_or_url).name,
-                "chunk": str(chunk_no),
-                "chunks": str(chunks),
-                "lifetime": lifetime,
-                "file": ("blob", f, "application/octet-stream"),
-            }
-            form_data = MultipartEncoder(fields)
-            headers = {
-                "content-type": form_data.content_type,
-            }
-            # convert the form-data into a binary string, this way we can control/throttle its read() behavior
-            form_data_binary = form_data.to_string()
-            del form_data
-
-        size = len(form_data_binary)
-        if bar:
+        if bar is not None:
             bar.desc = f'chunk {chunk_no + 1}/{chunks}'
-            bar.reset(total=size)
-            # bar.refresh()
 
-        def gen():
-            offset = 0
-            while True:
-                if self._failed_event.is_set():
-                    raise RuntimeError('Upload aborted')
-                if offset < size:
-                    update_tick = 1024 * 128
-                    yield form_data_binary[offset:offset + update_tick]
-                    if bar:
-                        bar.update(min(update_tick, size - offset))
-                        bar.refresh()
-                    offset += update_tick
-                else:
-                    with self._chunk_cond:
-                        while chunk_no != self.current_chunk and not self._failed_event.is_set():
-                            self._chunk_cond.wait(timeout=0.5)
-                    if self._failed_event.is_set():
-                        raise RuntimeError('Upload aborted')
-                    break
+        path = Path(self.file_or_url)
+        start = chunk_no * self.chunk_size
+        size = self._upload_size if self._upload_size is not None else path.stat().st_size
+        length = min(self.chunk_size, size - start)
+        if length <= 0:
+            raise EOFError('File ended before the start of the chunk')
+        fields = {
+            "id": self.token,
+            "name": path.name,
+            "chunk": str(chunk_no),
+            "chunks": str(chunks),
+            "lifetime": self._resolved_lifetime or self._resolve_lifetime(),
+        }
 
         for attempt in range(self.retries + 1):
-            if self._failed_event.is_set():
+            if self.failed:
                 return
             try:
-                if bar and attempt > 0:
-                    bar.reset(total=size)
-                streamer = StreamingIterator(size, gen())
-                resp = self.session.post(f"https://{self.server}/upload_chunk.php", data=streamer, headers=headers)
+                with path.open('rb') as source:
+                    fields["file"] = ("blob", _ChunkReader(source, start, length), "application/octet-stream")
+                    body = _OrderedEncoder(fields, self, chunk_no, bar)
+                    resp = self.session.post(f"https://{self.server}/upload_chunk.php", data=body,
+                                             headers={"Content-Type": body.content_type})
                 resp.raise_for_status()
                 resp_data = resp.json()
                 break
-            except Exception as ex:
-                if self._failed_event.is_set():
+            except (requests.RequestException, ConnectionError, ValueError) as ex:
+                if self.failed:
                     return
                 if attempt == self.retries:
                     self._abort_upload()
@@ -254,7 +263,7 @@ class GFile:
         self.current_chunk = 0
         self._failed_event.clear()
         assert Path(self.file_or_url).exists()
-        size = Path(self.file_or_url).stat().st_size
+        self._upload_size = size = Path(self.file_or_url).stat().st_size
         if size == 0:
             self._abort_upload()
             print(f'ERROR: Cannot upload empty (0-byte) file: {self.file_or_url}')
@@ -465,7 +474,7 @@ class GFile:
                     desc = filename if len(filename) <= 20 else filename[0:11] + '..' + filename[-7:]
                     self.pbar = tqdm(total=filesize, unit='B', unit_scale=True, unit_divisor=1024, desc=desc)
                 with open(temp, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=self.chunk_copy_size):
+                    for chunk in r.iter_content(chunk_size=self.buffer_size):
                         f.write(chunk)
                         if self.pbar: self.pbar.update(len(chunk))
             if self.pbar: self.pbar.close()

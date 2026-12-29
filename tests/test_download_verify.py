@@ -112,6 +112,16 @@ class DownloadVerifyHardeningTest(unittest.TestCase):
             self.assertEqual(downloaded, [])
             mock_run.assert_not_called()
 
+    def test_download_buffer_aliases(self):
+        for options in ({'buffer_size': '64KiB'}, {'chunk_copy_size': '64KiB'}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                gf = GFile('https://38.gigafile.nu/0301-test', **options)
+                stream = _make_stream_response({'Content-Disposition': 'attachment; filename=test.bin'}, [b'hello'])
+                gf.session.get = MagicMock(side_effect=[_make_download_page(), stream])
+                gf.download(str(Path(directory) / 'test.bin'))
+                stream.__enter__.return_value.iter_content.assert_called_once_with(chunk_size=65536)
+                self.assertEqual(gf.chunk_copy_size, gf.buffer_size)
+
     def test_download_handles_missing_content_length_without_key_error(self):
         with tempfile.TemporaryDirectory() as directory:
             out_path = Path(directory) / 'video.mp4'

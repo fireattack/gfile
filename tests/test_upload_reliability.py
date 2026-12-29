@@ -105,9 +105,8 @@ class UploadReliabilityTest(unittest.TestCase):
             chunk2_entered = threading.Event()
 
             def mock_post(url, data, headers):
-                # Read a small prefix (< payload size) so StreamingIterator does not
-                # advance the generator to the ordering barrier before we inspect chunk_no.
-                raw = data.read(max(1, data.size - 1))
+                # Inspect the chunk number before reading the final byte.
+                raw = data.read(max(1, data.len - 1))
                 if b'name="chunk"\r\n\r\n0\r\n' in raw:
                     _consume_streamer(data)
                     return _make_json_response({'status': 0})

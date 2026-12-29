@@ -7,7 +7,7 @@ __pycache__/
 test*
 !/tests/
 /tests/*
-!/tests/test_live_transfer.py
+!/tests/test_*.py
 note.txt
 
 # C extensions
