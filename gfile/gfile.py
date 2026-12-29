@@ -3,6 +3,7 @@ import functools
 import io
 import math
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -83,7 +84,7 @@ def split_file(input_file, out, target_size=None, start=0, chunk_copy_size=1024*
 
 class GFile:
     def __init__(self, file_or_url, progress=False, thread_num=4, chunk_size=1024*1024*10, chunk_copy_size=1024*1024, timeout=10,
-                 aria2=False, key=None, mute=False, verify=True, **kwargs) -> None:
+                 aria2=False, key=None, mute=False, verify=True, retries=5, **kwargs) -> None:
         self.file_or_url = file_or_url
         self.chunk_size = size_str_to_bytes(chunk_size)
         self.chunk_copy_size = size_str_to_bytes(chunk_copy_size)
@@ -92,14 +93,24 @@ class GFile:
         self.data = None
         self.pbar = None
         self.timeout = timeout
-        self.session = requests_retry_session()
+        self.retries = retries
+        self.session = requests_retry_session(retries=self.retries)
         self.session.request = functools.partial(self.session.request, timeout=self.timeout)
         self.cookies = None
         self.current_chunk = 0
+        self.failed = False
+        self._chunk_cond = threading.Condition()
+        self._failed_event = threading.Event()
         self.aria2 = aria2
         self.mute = mute
         self.verify = verify
         self.key = key
+
+    def _abort_upload(self):
+        self.failed = True
+        self._failed_event.set()
+        with self._chunk_cond:
+            self._chunk_cond.notify_all()
 
 
     def upload_chunk(self, chunk_no, chunks):
@@ -133,6 +144,8 @@ class GFile:
         def gen():
             offset = 0
             while True:
+                if self._failed_event.is_set():
+                    raise RuntimeError('Upload aborted')
                 if offset < size:
                     update_tick = 1024 * 128
                     yield form_data_binary[offset:offset + update_tick]
@@ -141,37 +154,61 @@ class GFile:
                         bar.refresh()
                     offset += update_tick
                 else:
-                    if chunk_no != self.current_chunk:
-                        time.sleep(0.01)
-                    else:
-                        break
-        while True:
+                    with self._chunk_cond:
+                        while chunk_no != self.current_chunk and not self._failed_event.is_set():
+                            self._chunk_cond.wait(timeout=0.5)
+                    if self._failed_event.is_set():
+                        raise RuntimeError('Upload aborted')
+                    break
+
+        max_retries = max(0, int(self.retries))
+        for attempt in range(max_retries + 1):
+            if self._failed_event.is_set():
+                return
             try:
+                if bar and attempt > 0:
+                    bar.reset(total=size)
                 streamer = StreamingIterator(size, gen())
                 resp = self.session.post(f"https://{self.server}/upload_chunk.php", data=streamer, headers=headers)
+                resp.raise_for_status()
+                resp_data = resp.json()
+                break
             except Exception as ex:
+                if self._failed_event.is_set():
+                    return
+                if attempt == max_retries:
+                    self._abort_upload()
+                    raise
                 if not self.mute:
                     print(ex)
-                    print('Retrying...')
-            else:
-                break
+                    print(f'Retrying chunk {chunk_no + 1}/{chunks} ({attempt + 1}/{max_retries})...')
+                if self._failed_event.wait(min(0.5 * 2**attempt, 30)):
+                    return
 
-        resp_data = resp.json()
-        self.current_chunk += 1
-
-        if 'url' in resp_data:
-            self.data = resp_data
-        if 'status' not in resp_data or resp_data['status']:
-            print(resp_data)
-            self.failed = True
+        if resp_data.get('status') != 0:
+            self._abort_upload()
+            raise RuntimeError(f'Chunk {chunk_no + 1}/{chunks} rejected: {resp_data}')
+        with self._chunk_cond:
+            if 'url' in resp_data:
+                self.data = resp_data
+            self.current_chunk += 1
+            self._chunk_cond.notify_all()
 
 
     def upload(self):
         self.token = uuid.uuid1().hex
         self.pbar = None
+        self.data = None
+        self.current_chunk = 0
         self.failed = False
+        self._chunk_cond = threading.Condition()
+        self._failed_event = threading.Event()
         assert Path(self.file_or_url).exists()
         size = Path(self.file_or_url).stat().st_size
+        if size == 0:
+            self.failed = True
+            print(f'ERROR: Cannot upload empty (0-byte) file: {self.file_or_url}')
+            return self
         chunks = math.ceil(size / self.chunk_size)
         if not self.mute:
             print(f'Filesize {bytes_to_size_str(size)}, chunk size: {bytes_to_size_str(self.chunk_size)}, total chunks: {chunks}')
@@ -183,37 +220,42 @@ class GFile:
 
         self.server = re.search(r'var server = "(.+?)"', self.session.get(f'https://{PRIMARY_DOMAIN}/').text)[1]
 
-        # upload the first chunk to set cookies properly.
-        self.upload_chunk(0, chunks)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num)
+        futures = []
+        try:
+            # Upload the first chunk to set cookies before starting workers.
+            self.upload_chunk(0, chunks)
+            for i in range(1, chunks):
+                futures.append(pool.submit(self.upload_chunk, i, chunks))
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        except (Exception, KeyboardInterrupt) as ex:
+            # Wake waiting workers before shutdown waits for them.
+            self._abort_upload()
+            for future in futures:
+                future.cancel()
+            print('Upload cancelled.' if isinstance(ex, KeyboardInterrupt) else f'ERROR: Upload failed: {ex}')
+            return self
+        finally:
+            pool.shutdown()
+            if self.failed:
+                self.data = None
+            if self.pbar:
+                for bar in self.pbar:
+                    bar.close()
 
-        # upload second to second last chunk(s)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num) as ex:
-            futures = {ex.submit(self.upload_chunk, i, chunks): i for i in range(1, chunks)}
-            try:
-                for future in concurrent.futures.as_completed(futures):
-                    if self.failed:
-                        print('ERROR: Upload failed!')
-                        for future in futures:
-                            future.cancel()
-                        return self
-            except KeyboardInterrupt:
-                print('\nUser cancelled the operation.')
-                for future in futures:
-                    future.cancel()
-                return self
-
-        if self.pbar:
-            for bar in self.pbar:
-                bar.close()
         print('')
-        if 'url' not in self.data:
+        if not self.data or 'url' not in self.data:
             print('ERROR: Something went wrong and upload failed. Returned data:', self.data)
+            self.failed = True
             return self
         self.data['finished_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         return self # for chain
 
 
     def get_download_page(self):
+        if not self.data or 'url' not in self.data:
+            return
         uploaded_url = self.data['url']
 
         f = Path(self.file_or_url)
