@@ -19,7 +19,7 @@ from tqdm import tqdm
 from urllib3.util.retry import Retry
 
 PRIMARY_DOMAIN = 'gigafile.nu'
-DEFAULT_LIFETIME = 100
+DEFAULT_LIFETIME = 'max'
 FALLBACK_LIFETIMES = [5, 7, 14, 30, 60, 100, 150]
 GF_METER_JS_URL = f'https://src.{PRIMARY_DOMAIN}/js/gf_meter.js'
 
@@ -136,23 +136,16 @@ class GFile:
 
 
     def _resolve_lifetime(self, homepage_html=None):
-        if self.lifetime is None:
-            return str(DEFAULT_LIFETIME)
-        if isinstance(self.lifetime, str) and self.lifetime.strip().lower() == 'max':
-            supported = self.get_supported_lifetimes(homepage_html=homepage_html)
+        value = DEFAULT_LIFETIME if self.lifetime is None else str(self.lifetime).strip().lower()
+        if value != 'max' and not value.isdecimal():
+            raise ValueError(f'Invalid lifetime: {value!r}. Expected a positive number of days or "max".')
+        supported = self.get_supported_lifetimes(homepage_html)
+        if value == 'max':
             return str(max(supported))
-        if isinstance(self.lifetime, bool):
-            raise ValueError(f'Invalid lifetime: {self.lifetime!r}')
-        try:
-            val = int(str(self.lifetime).strip())
-        except (TypeError, ValueError):
-            raise ValueError(f'Invalid lifetime: {self.lifetime!r}. Expected an integer number of days or "max".')
-        if val <= 0:
-            raise ValueError(f'Invalid lifetime: {val}. Must be a positive integer.')
-        supported = self.get_supported_lifetimes(homepage_html=homepage_html)
-        if val not in supported:
-            raise ValueError(f'Unsupported lifetime: {val}. Supported values: {supported}')
-        return str(val)
+        days = int(value)
+        if days not in supported:
+            raise ValueError(f'Unsupported lifetime: {value}. Supported values: {supported}')
+        return str(days)
 
 
     def upload_chunk(self, chunk_no, chunks):

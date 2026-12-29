@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from gfile import GFile, cmd
-from gfile.gfile import DEFAULT_LIFETIME, FALLBACK_LIFETIMES, GF_METER_JS_URL, _parse_lifetimes_from_js
+from gfile.gfile import FALLBACK_LIFETIMES, GF_METER_JS_URL, _parse_lifetimes_from_js
 
 
 SAMPLE_GF_METER_JS = """
@@ -71,12 +71,10 @@ class UploadLifetimeTest(unittest.TestCase):
         self.assertEqual(result, FALLBACK_LIFETIMES)
         gf.session.get.assert_called_once_with(GF_METER_JS_URL, timeout=5)
 
-    def test_default_lifetime_is_100_without_fetching_js(self):
+    def test_default_lifetime_uses_discovered_max(self):
         gf = GFile('dummy.bin', mute=True)
-        gf.session.get = MagicMock()
-
-        self.assertEqual(gf._resolve_lifetime(), str(DEFAULT_LIFETIME))
-        gf.session.get.assert_not_called()
+        gf.get_supported_lifetimes = MagicMock(return_value=[5, 200, 30])
+        self.assertEqual(gf._resolve_lifetime(), '200')
 
     def test_max_lifetime_uses_highest_supported_value(self):
         gf = GFile('dummy.bin', lifetime='max', mute=True)
@@ -136,6 +134,9 @@ class UploadLifetimeTest(unittest.TestCase):
         fake_instance = MagicMock()
         fake_instance.upload.return_value = fake_instance
         with patch.object(cmd, 'GFile', return_value=fake_instance) as mock_gfile:
-            with patch.object(sys, 'argv', ['gfile', '-l', 'max', 'upload', 'sample.bin']):
+            with patch.object(sys, 'argv', ['gfile', 'upload', 'sample.bin']):
                 cmd.main()
             self.assertEqual(mock_gfile.call_args.kwargs['lifetime'], 'max')
+            with patch.object(sys, 'argv', ['gfile', '-l', '30', 'upload', 'sample.bin']):
+                cmd.main()
+            self.assertEqual(mock_gfile.call_args.kwargs['lifetime'], '30')
