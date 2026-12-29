@@ -228,7 +228,7 @@ class GFile:
             if self.failed:
                 return
             try:
-                with path.open('rb') as source:
+                with path.open('rb', buffering=self.buffer_size) as source:
                     fields["file"] = ("blob", _ChunkReader(source, start, length), "application/octet-stream")
                     body = _OrderedEncoder(fields, self, chunk_no, bar)
                     resp = self.session.post(f"https://{self.server}/upload_chunk.php", data=body,

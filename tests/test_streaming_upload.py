@@ -8,13 +8,24 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from gfile import GFile
 from gfile.gfile import _ChunkReader
 
 
 class StreamingUploadTest(unittest.TestCase):
+    def test_upload_file_buffer(self):
+        for options, expected in [({}, 1024**2), ({'buffer_size': '64KiB'}, 65536),
+                                  ({'chunk_copy_size': '32KiB'}, 32768)]:
+            with self.subTest(options=options):
+                gf = GFile(__file__, retries=0, **options)
+                gf.token, gf.server, gf._resolved_lifetime = 'test', 'localhost', '5'
+                gf.session.post = Mock(return_value=Mock(json=lambda: {'status': 0}))
+                with patch.object(Path, 'open', autospec=True, side_effect=Path.open) as opened:
+                    gf.upload_chunk(0, 1)
+                opened.assert_called_once_with(Path(__file__), 'rb', buffering=expected)
+
     def test_chunk_boundaries_and_truncation(self):
         with tempfile.TemporaryFile() as source:
             source.write(b'0123456789')

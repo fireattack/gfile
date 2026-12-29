@@ -26,7 +26,7 @@ def main():
     parser.add_argument('--aria2', nargs='?', const="-x10 -s10", default=None, help='download with aria2. You can also specify optional arguments (default: "-x10 -s10", make sure to quote). `-o` is already automatically included.')
     parser.add_argument('-n', '--thread-num', dest='thread_num', default=8, type=int, help='number of threads used for upload [default: 8]')
     parser.add_argument('-s', '--chunk-size', dest='chunk_size', default="100MB", help='upload chunk size [default: 100MB]')
-    parser.add_argument('-m', '--buffer-size', '--copy-size', default="1MB", help='buffer size for direct downloads [default: 1MB]')
+    parser.add_argument('-m', '--buffer-size', '--copy-size', default="1MB", help='buffer size per upload worker and for direct downloads [default: 1MiB]')
     parser.add_argument('-t', '--timeout', type=int, default=10, help='specifies timeout time (in seconds) [default: 10]')
     parser.add_argument('-l', '--lifetime', default='max', help='file retention period in days, or "max" for the longest supported lifetime [default: max]')
     parser.add_argument('-k', '--key', '--password', dest='key', default=None, help='specifies the key/password for the file')
