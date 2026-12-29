@@ -227,15 +227,18 @@ class GFile:
 
 
     @staticmethod
-    def _validate_download_response(response):
+    def _validate_download_response(response, name):
+        response.raise_for_status()
         lower = {k.lower(): v for k, v in response.headers.items()}
         content_type = (lower.get('content-type') or '').split(';', 1)[0].strip().lower()
         if content_type.startswith('text/') or content_type == 'application/json':
-            return False, f'unexpected Content-Type {content_type!r}'
+            print(f'ERROR: Unexpected Content-Type {content_type!r} for {name}.')
+            return False
         content_disposition = lower.get('content-disposition') or ''
         if not re.search(r'\bfilename\*?\s*=', content_disposition, re.IGNORECASE):
-            return False, f'missing filename in Content-Disposition ({content_disposition!r})'
-        return True, None
+            print(f'ERROR: Missing filename in Content-Disposition for {name}.')
+            return False
+        return True
 
 
     def get_download_page(self):
@@ -255,10 +258,7 @@ class GFile:
             file_id = files_info[0][2]
             download_url = uploaded_url.rsplit('/', 1)[0] + '/download.php?file=' + file_id
             with self.session.get(download_url, stream=True) as r:
-                r.raise_for_status()
-                valid, reason = self._validate_download_response(r)
-                if not valid:
-                    print(f"ERROR: Verification response for {f.name} at {uploaded_url} is not a valid file download ({reason}).")
+                if not self._validate_download_response(r, f.name):
                     return
                 uploaded_size = self._parse_content_length(r.headers)
             if not uploaded_size or uploaded_size != f_size:
@@ -348,10 +348,7 @@ class GFile:
             if self.aria2:
                 # resolve the redirect manually so aria2 get the correct cookies
                 with self.session.get(download_url, stream=True) as response:
-                    response.raise_for_status()
-                    valid, reason = self._validate_download_response(response)
-                    if not valid:
-                        print(f"ERROR: Download response for {web_name} is not a valid file download ({reason}).")
+                    if not self._validate_download_response(response, web_name):
                         continue
                     aria2_url = response.url
                 cookie_str = "; ".join([f"{cookie.name}={cookie.value}" for cookie in self.session.cookies])
@@ -363,10 +360,7 @@ class GFile:
 
             temp = filename + '.dl'
             with self.session.get(download_url, stream=True) as r:
-                r.raise_for_status()
-                valid, reason = self._validate_download_response(r)
-                if not valid:
-                    print(f"ERROR: Download response for {web_name} is not a valid file download ({reason}).")
+                if not self._validate_download_response(r, web_name):
                     continue
                 filesize = self._parse_content_length(r.headers)
                 if self.progress:
