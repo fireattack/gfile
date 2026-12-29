@@ -112,6 +112,26 @@ class DownloadVerifyHardeningTest(unittest.TestCase):
             self.assertEqual(downloaded, [])
             mock_run.assert_not_called()
 
+    @patch('gfile.gfile.run')
+    def test_aria2_output_paths(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            for path in (Path('file.bin'), Path('sub dir/file.bin'), Path(directory) / 'file name.bin'):
+                gf = GFile('https://38.gigafile.nu/0301-test', aria2='-x2')
+                stream = _make_stream_response({'Content-Disposition': 'attachment; filename=test.bin'})
+                gf.session.get = MagicMock(side_effect=[_make_download_page(), stream])
+                self.assertEqual(gf.download(str(path)), [str(path)])
+                args = run.call_args.args[0]
+                self.assertEqual(args[args.index('-o') + 1], path.name)
+                if path.parent == Path('.'):
+                    self.assertNotIn('-d', args)
+                else:
+                    self.assertEqual(args[args.index('-d') + 1], str(path.parent))
+
+    def test_invalid_filename_parameters(self):
+        for value in ('filename=""', 'x-filename=test.bin'):
+            response = MagicMock(headers={'Content-Disposition': 'attachment; ' + value})
+            self.assertFalse(GFile._validate_download_response(response, 'test.bin'))
+
     def test_download_buffer_aliases(self):
         for options in ({'buffer_size': '64KiB'}, {'chunk_copy_size': '64KiB'}):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:

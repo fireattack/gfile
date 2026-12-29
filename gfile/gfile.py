@@ -342,7 +342,7 @@ class GFile:
             print(f'ERROR: Unexpected Content-Type {content_type!r} for {name}.')
             return False
         content_disposition = lower.get('content-disposition') or ''
-        if not re.search(r'\bfilename\*?\s*=', content_disposition, re.IGNORECASE):
+        if not re.search(r'(?:^|;)\s*filename\*?\s*=\s*(?:"[^"]+"|[^"\s;]+)', content_disposition, re.IGNORECASE):
             print(f'ERROR: Missing filename in Content-Disposition for {name}.')
             return False
         return True
@@ -461,8 +461,11 @@ class GFile:
                         continue
                     aria2_url = response.url
                 cookie_str = "; ".join([f"{cookie.name}={cookie.value}" for cookie in self.session.cookies])
-                cmd = ['aria2c', aria2_url, '--header', f'Cookie: {cookie_str}', '-o', filename]
-                cmd.extend(self.aria2.split(' '))
+                path = Path(filename)
+                cmd = ['aria2c', aria2_url, '--header', f'Cookie: {cookie_str}', '-o', path.name]
+                if path.parent != Path('.'):
+                    cmd.extend(['-d', str(path.parent)])
+                cmd.extend(self.aria2.split())
                 run(cmd, check=True)
                 downloaded.append(filename)
                 continue
@@ -472,28 +475,23 @@ class GFile:
                 if not self._validate_download_response(r, web_name):
                     continue
                 filesize = self._parse_content_length(r.headers)
-                if self.progress:
-                    desc = filename if len(filename) <= 20 else filename[0:11] + '..' + filename[-7:]
-                    self.pbar = tqdm(total=filesize, unit='B', unit_scale=True, unit_divisor=1024, desc=desc)
-                with open(temp, 'wb') as f:
+                desc = filename if len(filename) <= 20 else filename[:11] + '..' + filename[-7:]
+                with open(temp, 'wb') as f, tqdm(total=filesize, unit='B', unit_scale=True,
+                                                unit_divisor=1024, desc=desc, disable=not self.progress) as bar:
                     for chunk in r.iter_content(chunk_size=self.buffer_size):
                         f.write(chunk)
-                        if self.pbar: self.pbar.update(len(chunk))
-            if self.pbar: self.pbar.close()
+                        bar.update(len(chunk))
 
-            filesize_downloaded = Path(temp).stat().st_size
+            actual = Path(temp).stat().st_size
             if filesize is None:
-                print(f'Filesize check: Content-Length header missing; downloaded {filesize_downloaded} bytes.')
-                rename(temp, filename)
-                downloaded.append(filename)
+                print(f'No valid Content-Length. Downloaded {actual} bytes without a size check.')
+            elif filesize != actual:
+                print(f'ERROR: Expected {filesize} bytes, got {actual}. Incomplete download saved to {temp}.')
+                continue
             else:
-                print(f'Filesize check: expected: {filesize}; actual: {filesize_downloaded}', end=' ')
-                if filesize == filesize_downloaded:
-                    print("Succeeded.")
-                    rename(temp, filename)
-                    downloaded.append(filename)
-                else:
-                    print(f"ERROR: Downloaded file is corrupt. Please check the broken file at {temp} and delete it yourself if needed.")
+                print(f'Filesize check: expected: {filesize}; actual: {actual} Succeeded.')
+            rename(temp, filename)
+            downloaded.append(filename)
         if len(downloaded) != len(files_info):
             self._failed_event.set()
         return downloaded
