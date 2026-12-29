@@ -123,13 +123,9 @@ class UploadLifetimeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             gf_bad._resolve_lifetime()
 
-        gf_str = GFile('dummy.bin', lifetime='forever', mute=True)
-        with self.assertRaises(ValueError):
-            gf_str._resolve_lifetime()
-
-        gf_neg = GFile('dummy.bin', lifetime=-5, mute=True)
-        with self.assertRaises(ValueError):
-            gf_neg._resolve_lifetime()
+        for value in ('forever', -5, 0):
+            with self.assertRaises(ValueError):
+                GFile('dummy.bin', lifetime=value)
 
     def test_cli_parses_lifetime_flag(self):
         fake_instance = MagicMock()

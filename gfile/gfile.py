@@ -47,7 +47,8 @@ def size_str_to_bytes(size_str):
     if isinstance(size_str, int):
         return size_str
     m = re.search(r'^(?P<num>\d+) ?((?P<unit>[KMGTPEZY]?)(iB|B)?)$', size_str, re.IGNORECASE)
-    assert m
+    if not m:
+        raise ValueError(f'Invalid size: {size_str!r}')
     units = ("B", "K", "M", "G", "T", "P", "E", "Z", "Y")
     unit = (m['unit'] or 'B').upper()
     return int(math.pow(1024, units.index(unit)) * int(m['num']))
@@ -127,6 +128,8 @@ class GFile:
         self.file_or_url = file_or_url
         self.chunk_size = size_str_to_bytes(chunk_size)
         self.buffer_size = size_str_to_bytes(chunk_copy_size if buffer_size is None else buffer_size)
+        if min(self.chunk_size, self.buffer_size, thread_num) <= 0:
+            raise ValueError('Chunk size, buffer size and thread count must be positive.')
         self.thread_num = thread_num
         self.progress = progress
         self.data = None
@@ -144,7 +147,9 @@ class GFile:
         self.mute = mute
         self.verify = verify
         self.key = key
-        self.lifetime = lifetime
+        self.lifetime = DEFAULT_LIFETIME if lifetime is None else str(lifetime).strip().lower()
+        if self.lifetime != 'max' and (not self.lifetime.isdecimal() or int(self.lifetime) <= 0):
+            raise ValueError(f'Invalid lifetime: {lifetime!r}. Expected a positive number of days or "max".')
         self._resolved_lifetime = None
         self._upload_size = None
 
@@ -178,15 +183,12 @@ class GFile:
 
 
     def _resolve_lifetime(self, homepage_html=None):
-        value = DEFAULT_LIFETIME if self.lifetime is None else str(self.lifetime).strip().lower()
-        if value != 'max' and not value.isdecimal():
-            raise ValueError(f'Invalid lifetime: {value!r}. Expected a positive number of days or "max".')
         supported = self.get_supported_lifetimes(homepage_html)
-        if value == 'max':
+        if self.lifetime == 'max':
             return str(max(supported))
-        days = int(value)
+        days = int(self.lifetime)
         if days not in supported:
-            raise ValueError(f'Unsupported lifetime: {value}. Supported values: {supported}')
+            raise ValueError(f'Unsupported lifetime: {days}. Supported values: {supported}')
         return str(days)
 
 
@@ -262,7 +264,6 @@ class GFile:
         self.data = None
         self.current_chunk = 0
         self._failed_event.clear()
-        assert Path(self.file_or_url).exists()
         self._upload_size = size = Path(self.file_or_url).stat().st_size
         if size == 0:
             self._abort_upload()
@@ -311,7 +312,6 @@ class GFile:
                 for bar in self.pbar:
                     bar.close()
 
-        print('')
         if not self.data or 'url' not in self.data:
             print('ERROR: Something went wrong and upload failed. Returned data:', self.data)
             self._abort_upload()
@@ -433,9 +433,11 @@ class GFile:
 
 
     def download(self, output=None):
+        self._failed_event.clear()
         downloaded = []
         files_info = self.parse_download_page(self.file_or_url)
         if not files_info:
+            self._failed_event.set()
             return downloaded
         for idx, (web_name, size_str, file_id) in enumerate(files_info, 1):
             print(f'Name: {web_name}, size: {size_str}, id: {file_id}')
@@ -492,4 +494,6 @@ class GFile:
                     downloaded.append(filename)
                 else:
                     print(f"ERROR: Downloaded file is corrupt. Please check the broken file at {temp} and delete it yourself if needed.")
+        if len(downloaded) != len(files_info):
+            self._failed_event.set()
         return downloaded

@@ -1,6 +1,7 @@
 
 import argparse
 from enum import Enum
+from subprocess import CalledProcessError
 
 if __name__ == '__main__' and __package__ is None:
     from gfile import GFile
@@ -36,11 +37,22 @@ def main():
 
     args = parser.parse_args()
 
-    gf = GFile(**args.__dict__)
-    if args.action == Action.download:
-        gf.download(args.output)
-    else:
-        gf.upload().get_download_page()
+    if args.timeout <= 0:
+        parser.error('Timeout must be positive.')
+
+    try:
+        gf = GFile(**vars(args))
+        if args.action == Action.download:
+            if not gf.download(args.output) or gf.failed:
+                raise SystemExit(1)
+        elif not gf.upload().get_download_page():
+            raise SystemExit(1)
+    except ValueError as exc:
+        parser.error(str(exc))
+    except CalledProcessError as exc:
+        parser.exit(1, f'ERROR: aria2c exited with status {exc.returncode}.\n')
+    except (OSError, RuntimeError) as exc:
+        parser.exit(1, f'ERROR: {exc}\n')
 
 if __name__ == "__main__":
     main()
