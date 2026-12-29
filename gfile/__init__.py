@@ -2,4 +2,4 @@ from .gfile import GFile
 
 
 __author__ = """Sraqzit, fireattack"""
-__version__ = '3.3.2'
+__version__ = '3.4.0'
