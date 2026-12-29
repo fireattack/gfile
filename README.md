@@ -50,7 +50,7 @@ options:
   -s CHUNK_SIZE, --chunk-size CHUNK_SIZE
                         upload chunk size [default: 100MB]
   -m BUFFER_SIZE, --buffer-size BUFFER_SIZE, --copy-size BUFFER_SIZE
-                        buffer size for direct downloads [default: 1MB]
+                        buffer size per upload worker and for direct downloads [default: 1MiB]
   -t TIMEOUT, --timeout TIMEOUT
                         specifies timeout time (in seconds) [default: 10]
   -l LIFETIME, --lifetime LIFETIME
@@ -66,7 +66,7 @@ options:
 
 * Uploads default to the longest retention period listed by GigaFile. Use `--lifetime 100` for the previous default. If the site list is unavailable, gfile falls back to 5, 7, 14, 30, 60, 100 and 150 days.
 * `--chunk-size` sets the size of each upload request's file data. Workers read directly from disk and hold back the last byte of each request until the preceding chunk succeeds. Increasing the chunk size no longer allocates an entire chunk per worker.
-* `--buffer-size` controls direct downloads only. The old `--copy-size` and `-m` flags still work. Uploads and aria2 manage their own buffers.
+* `--buffer-size` sets the file read buffer per upload worker and the block size for direct downloads. At the default of 1 MiB, eight active upload workers use up to 8 MiB for file buffers, plus other process memory. The old `--copy-size` and `-m` flags still work. aria2 manages its own buffers.
 * Upload verification checks the remote file size by default. Use `--no-verify` to skip that check.
 
 The CLI exits with code `0` on success, `1` on transfer or verification failure (including partial downloads), and `2` for invalid arguments.
@@ -86,7 +86,7 @@ filenames = GFile('https://XX.gigafile.nu/YYY', buffer_size='1MiB').download()
 url = GFile('path/to/file', progress=True, lifetime='max').upload().get_download_page()
 ```
 
-The Python API defaults to four workers and 10 MiB upload chunks. The CLI defaults to eight workers and 100 MiB chunks. Both use a 1 MiB download buffer. The old `chunk_copy_size` keyword still works. If both names are supplied, `buffer_size` takes precedence.
+The Python API defaults to four workers and 10 MiB upload chunks. The CLI defaults to eight workers and 100 MiB chunks. Both default to a 1 MiB buffer for uploads and direct downloads. The old `chunk_copy_size` keyword still works. If both names are supplied, `buffer_size` takes precedence.
 
 ## Testing
 
