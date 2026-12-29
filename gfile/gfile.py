@@ -285,7 +285,7 @@ class GFile:
 
         if self.progress:
             self.pbar = []
-            for i in range(self.thread_num):
+            for i in range(min(chunks, self.thread_num)):
                 self.pbar.append(tqdm(total=size, unit="B", unit_scale=True, leave=False, unit_divisor=1024, ncols=100, position=i))
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num)
@@ -309,7 +309,8 @@ class GFile:
             if self.failed:
                 self.data = None
             if self.pbar:
-                for bar in self.pbar:
+                # Only the top bar resets the cursor to column zero on close.
+                for bar in reversed(self.pbar):
                     bar.close()
 
         if not self.data or 'url' not in self.data:

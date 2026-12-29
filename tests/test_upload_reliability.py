@@ -1,7 +1,9 @@
+import io
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -27,6 +29,18 @@ class UploadReliabilityTest(unittest.TestCase):
         lifetimes = patch.object(GFile, 'get_supported_lifetimes', return_value=[5, 100, 150])
         lifetimes.start()
         self.addCleanup(lifetimes.stop)
+
+    def test_upload_summary_starts_at_left_margin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'sample.bin'
+            path.write_bytes(b'ab')
+            gf = GFile(path, chunk_size=1, thread_num=8, progress=True, verify=False)
+            gf.session.get = MagicMock(return_value=MagicMock(text='var server = "38.gigafile.nu";'))
+            gf.session.post = MagicMock(return_value=_make_json_response({'status': 0, 'url': 'ok'}))
+            output = io.StringIO()
+            with redirect_stderr(output), redirect_stdout(output):
+                self.assertEqual(gf.upload().get_download_page(), 'ok')
+            self.assertRegex(output.getvalue(), r'[\r\n]Finished at ')
 
     def test_only_chunk_posts_skip_adapter_retries(self):
         gf = GFile(__file__, retries=2, mute=True)
