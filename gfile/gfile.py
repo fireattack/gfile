@@ -162,7 +162,6 @@ class GFile:
                     break
 
         max_retries = max(0, int(self.retries))
-        last_exc = None
         for attempt in range(max_retries + 1):
             if self._failed_event.is_set():
                 return
@@ -177,29 +176,22 @@ class GFile:
             except Exception as ex:
                 if self._failed_event.is_set():
                     return
-                last_exc = ex
-                if attempt < max_retries:
-                    delay = min(0.5 * (2 ** attempt), 30)
-                    if not self.mute:
-                        print(ex)
-                        print(f'Retrying chunk {chunk_no + 1}/{chunks} ({attempt + 1}/{max_retries})...')
-                    if self._failed_event.wait(delay):
-                        return
-        else:
-            if not self.mute:
-                print(f'ERROR: Chunk {chunk_no + 1}/{chunks} failed after {max_retries + 1} attempts: {last_exc}')
-            self._abort_upload()
-            raise last_exc
+                if attempt == max_retries:
+                    self._abort_upload()
+                    raise
+                if not self.mute:
+                    print(ex)
+                    print(f'Retrying chunk {chunk_no + 1}/{chunks} ({attempt + 1}/{max_retries})...')
+                if self._failed_event.wait(min(0.5 * 2**attempt, 30)):
+                    return
 
+        if resp_data.get('status') != 0:
+            self._abort_upload()
+            raise RuntimeError(f'Chunk {chunk_no + 1}/{chunks} rejected: {resp_data}')
         with self._chunk_cond:
             if 'url' in resp_data:
                 self.data = resp_data
-            if 'status' not in resp_data or resp_data['status']:
-                print(resp_data)
-                self.failed = True
-                self._failed_event.set()
-            else:
-                self.current_chunk += 1
+            self.current_chunk += 1
             self._chunk_cond.notify_all()
 
 
@@ -228,45 +220,26 @@ class GFile:
 
         self.server = re.search(r'var server = "(.+?)"', self.session.get(f'https://{PRIMARY_DOMAIN}/').text)[1]
 
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num)
+        futures = []
         try:
-            # upload the first chunk to set cookies properly.
-            try:
-                self.upload_chunk(0, chunks)
-            except Exception as ex_err:
-                self._abort_upload()
-                if not self.mute:
-                    print(f'ERROR: Upload failed: {ex_err}')
-                return self
-
-            if self.failed:
-                print('ERROR: Upload failed!')
-                return self
-
-            # upload second to last chunk(s)
-            if chunks > 1:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=self.thread_num) as ex:
-                    futures = {ex.submit(self.upload_chunk, i, chunks): i for i in range(1, chunks)}
-                    try:
-                        for future in concurrent.futures.as_completed(futures):
-                            try:
-                                future.result()
-                            except Exception as ex_err:
-                                self._abort_upload()
-                                if not self.mute:
-                                    print(f'ERROR: Upload chunk {futures[future] + 1}/{chunks} failed: {ex_err}')
-                            if self.failed:
-                                print('ERROR: Upload failed!')
-                                self._abort_upload()
-                                for f in futures:
-                                    f.cancel()
-                                return self
-                    except KeyboardInterrupt:
-                        print('\nUser cancelled the operation.')
-                        self._abort_upload()
-                        for f in futures:
-                            f.cancel()
-                        return self
+            # Upload the first chunk to set cookies before starting workers.
+            self.upload_chunk(0, chunks)
+            for i in range(1, chunks):
+                futures.append(pool.submit(self.upload_chunk, i, chunks))
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        except (Exception, KeyboardInterrupt) as ex:
+            # Wake waiting workers before shutdown waits for them.
+            self._abort_upload()
+            for future in futures:
+                future.cancel()
+            print('Upload cancelled.' if isinstance(ex, KeyboardInterrupt) else f'ERROR: Upload failed: {ex}')
+            return self
         finally:
+            pool.shutdown()
+            if self.failed:
+                self.data = None
             if self.pbar:
                 for bar in self.pbar:
                     bar.close()
